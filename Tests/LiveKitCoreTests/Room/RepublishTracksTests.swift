@@ -49,6 +49,21 @@ private final class RepublishWatcher: NSObject, RoomDelegate, @unchecked Sendabl
     }
 }
 
+/// Resolves once the local participant's microphone is taken down, which a full reconnect does
+/// just before it publishes the same track again.
+private final class UnpublishWatcher: NSObject, RoomDelegate, @unchecked Sendable {
+    private let _completer = AsyncCompleter<Void>(label: "Unpublished track", defaultTimeout: 30)
+
+    func waitForUnpublish() async throws {
+        try await _completer.wait()
+    }
+
+    func room(_: Room, participant _: LocalParticipant, didUnpublishTrack publication: LocalTrackPublication) {
+        guard publication.source == .microphone else { return }
+        _completer.resume(returning: ())
+    }
+}
+
 /// Records `.stopped` transitions, so a test can distinguish a capture source that was torn
 /// down from one that was only detached from its sender.
 private final class CapturerStopSpy: VideoCapturerDelegate, @unchecked Sendable {
@@ -132,6 +147,69 @@ struct RepublishTracksTests {
             case .noCapturer:
                 #expect(capturer == nil)
             }
+        }
+    }
+
+    /// The microphone switched on or off between the reconnect taking it down and publishing it
+    /// again: the call has to act on the track that is on its way back. Enabling used to publish a
+    /// second one beside it, and disabling did nothing.
+    @Test(arguments: [true, false])
+    func microphoneSetDuringRepublish(enabled: Bool) async throws {
+        // If this regresses, enabling asks for the real microphone. Manual rendering mode would avoid that,
+        // but it is process-wide, and leaving it crashes WebRTC while another suite has a room up.
+        let watcher = UnpublishWatcher()
+
+        try await TestEnvironment.withRooms([RoomTestingOptions(delegate: watcher, canPublish: true)]) { rooms in
+            let participant = rooms[0].localParticipant
+            let track = TestAudioTrack()
+            try await participant.publish(audioTrack: track)
+
+            try await rooms[0].debug_simulate(scenario: .fullReconnect)
+            try await watcher.waitForUnpublish()
+            let publication = try await participant.setMicrophone(enabled: enabled)
+
+            #expect(publication?.track === track)
+            // Long enough for a second one to arrive.
+            try await Task.sleep(nanoseconds: 2_000_000_000)
+            #expect(participant.audioTracks.count == 1)
+            #expect(participant.audioTracks.first?.track === track)
+            #expect(participant.isMicrophoneEnabled() == enabled)
+        }
+    }
+
+    /// A republish whose turn comes while another full reconnect is under way leaves the tracks to
+    /// that one. Taken down with nothing to publish them to, they would not come back.
+    @Test func republishQueuedIntoAnotherReconnect() async throws {
+        let watcher = RepublishWatcher(source: .microphone)
+
+        try await TestEnvironment.withRooms([RoomTestingOptions(delegate: watcher, canPublish: true)]) { rooms in
+            let room = rooms[0]
+            let participant = room.localParticipant
+            let track = TestAudioTrack()
+            let publication = try await participant.publish(audioTrack: track)
+            watcher.expectRepublish(replacing: publication.sid)
+
+            // Holds the queue until the reconnect below has begun.
+            let holding = AsyncCompleter<Void>(label: "Holding the queue", defaultTimeout: 30)
+            let holder = Task {
+                try await participant._publishSerialRunner.run {
+                    holding.resume(returning: ())
+                    while room.connectionState != .reconnecting {
+                        try await Task.sleep(nanoseconds: 1_000_000)
+                    }
+                    return nil
+                }
+            }
+            try await holding.wait()
+            let queued = Task { try await participant.republishAllTracks() }
+
+            try await room.debug_simulate(scenario: .fullReconnect)
+            _ = try await holder.value
+            try await queued.value
+
+            let republished = try await watcher.waitForRepublish()
+            #expect(republished.track === track)
+            #expect(participant.audioTracks.count == 1)
         }
     }
 

@@ -349,7 +349,21 @@ extension LocalParticipant {
             }
     }
 
+    /// Serialized with the other publishes. A microphone enabled while the tracks are down
+    /// (``set(source:enabled:captureOptions:publishOptions:)``) would otherwise find no publication,
+    /// and publish a second track beside the one on its way back.
     func republishAllTracks() async throws {
+        _ = try await _publishSerialRunner.run {
+            try await self._republishAllTracks()
+            return nil
+        }
+    }
+
+    private func _republishAllTracks() async throws {
+        // Another full reconnect can begin while this waits its turn. That one republishes the tracks;
+        // taken down now, with nothing to publish them to, they would be lost.
+        guard _room?.connectionState == .connected else { return }
+
         let publications = _state.trackPublications.values.compactMap { $0 as? LocalTrackPublication }
         let mediaTracks = publications.compactMap { $0.track as? LocalTrack }
 
